@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /*
  * DynaTech helped a lot to make this!
@@ -45,8 +46,10 @@ import java.util.Map;
  */
 public abstract class AbstractMachineBlock extends SlimefunItem implements EnergyNetComponent {
 
-    public static Map<Block, MachineRecipe> processing = new HashMap<>();
-    public static Map<Block, Integer> progress = new HashMap<>();
+    public static Map<Block, MachineRecipe> processing = new ConcurrentHashMap<>();
+    public static Map<Block, Integer> progress = new ConcurrentHashMap<>();
+
+    private final MachineProcessStore processStore = new MachineProcessStore();
 
     protected final List<MachineRecipe> recipes = new ArrayList<>();
 
@@ -165,25 +168,27 @@ public abstract class AbstractMachineBlock extends SlimefunItem implements Energ
     }
 
     public MachineRecipe getProcessing(Block b) {
-        return processing.get(b);
+        MachineProcessStore.ActiveOperation op = processStore.getOrLoad(b.getLocation());
+        return op != null ? op.getRecipe() : null;
     }
 
     public boolean isProcessing(Block b) {
-        return processing.get(b) != null;
+        return getProcessing(b) != null;
     }
 
     protected void tick(Block b) {
-        if (getCharge(b.getLocation()) < getEnergyConsumption()) {
+        BlockMenu inv = BlockStorage.getInventory(b);
+        if (inv == null) {
             return;
         }
-        BlockMenu inv = BlockStorage.getInventory(b);
 
-        if (isProcessing(b)) {
-            int timeLeft = progress.get(b);
+        MachineProcessStore.ActiveOperation op = processStore.getOrLoad(b.getLocation());
+        if (op != null) {
+            processing.put(b, op.getRecipe());
+            int timeLeft = op.getRemainingTicks();
+            progress.put(b, timeLeft);
 
             if (timeLeft > 0) {
-                ChestMenuUtils.updateProgressbar(inv, getProgressBarSlot(), timeLeft, processing.get(b).getTicks(), getProgressBar());
-
                 if (isChargeable()) {
                     if (getCharge(b.getLocation()) < getEnergyConsumption()) {
                         return;
@@ -192,25 +197,40 @@ public abstract class AbstractMachineBlock extends SlimefunItem implements Energ
                     removeCharge(b.getLocation(), getEnergyConsumption());
                 }
 
-                progress.put(b, timeLeft - 1);
-
+                ChestMenuUtils.updateProgressbar(inv, getProgressBarSlot(), timeLeft, op.getTotalTicks(), getProgressBar());
+                int nextRemaining = timeLeft - 1;
+                processStore.updateRemaining(b.getLocation(), op, nextRemaining);
+                progress.put(b, nextRemaining);
             } else {
-                inv.replaceExistingItem(getProgressBarSlot(),new CustomItemStack(Material.BLACK_STAINED_GLASS_PANE, " "));
-
-                for (ItemStack output : processing.get(b).getOutput()) {
-                    inv.pushItem(output.clone(), getOutputSlots());
+                ItemStack[] outputs = op.getOutputs();
+                if (!InvUtils.fitAll(inv.toInventory(), outputs, getOutputSlots())) {
+                    return;
                 }
 
-                processing.remove(b);
-                progress.remove(b);
+                if (processStore.complete(b.getLocation(), op)) {
+                    processing.remove(b);
+                    progress.remove(b);
+                    inv.replaceExistingItem(getProgressBarSlot(), new CustomItemStack(Material.BLACK_STAINED_GLASS_PANE, " "));
 
+                    for (ItemStack output : outputs) {
+                        inv.pushItem(output.clone(), getOutputSlots());
+                    }
+                }
             }
         } else {
+            if (isChargeable() && getCharge(b.getLocation()) < getEnergyConsumption()) {
+                return;
+            }
+
             MachineRecipe next = findNextRecipe(inv);
 
             if (next != null) {
-                processing.put(b, next);
-                progress.put(b, next.getTicks());
+                ItemStack[] refundInputs = isInputConsumed()
+                        ? MachineProcessStore.cloneArray(next.getInput())
+                        : new ItemStack[0];
+                MachineProcessStore.ActiveOperation started = processStore.start(b.getLocation(), next, refundInputs);
+                processing.put(b, started.getRecipe());
+                progress.put(b, started.getRemainingTicks());
             }
         }
     }
@@ -371,16 +391,25 @@ public abstract class AbstractMachineBlock extends SlimefunItem implements Energ
 
             @Override
             public void onBlockBreak(Block b) {
+                MachineProcessStore.ActiveOperation claimed = processStore.claimForBreak(b.getLocation());
+                processing.remove(b);
+                progress.remove(b);
+
                 BlockMenu inv = BlockStorage.getInventory(b);
 
                 if (inv != null) {
                     inv.dropItems(b.getLocation(), getInputSlots());
                     inv.dropItems(b.getLocation(), getOutputSlots());
-
                 }
 
-                processing.remove(b);
-                progress.remove(b);
+                if (claimed != null && b.getWorld() != null) {
+                    for (ItemStack refund : claimed.getConsumedInputs()) {
+                        if (refund != null && !refund.getType().isAir() && refund.getAmount() > 0) {
+                            b.getWorld().dropItemNaturally(b.getLocation(), refund.clone());
+                        }
+                    }
+                }
+
                 blockExtras(b);
             }
 
